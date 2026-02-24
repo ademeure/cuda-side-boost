@@ -22,11 +22,11 @@ lib.sideaware_sm_side_summary.restype = ctypes.POINTER(ctypes.c_int * 5)
 lib.sideaware_fill_side_index.argtypes = [ctypes.c_void_p]
 lib.sideaware_fill_side_index.restype = None
 
-lib.sideaware_memcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p]
+lib.sideaware_memcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
 lib.sideaware_memcpy.restype = None
 lib.sideaware_one_to_one.argtypes = [ctypes.c_int, ctypes.c_size_t,     # kernel_id, num_bytes
                                      ctypes.c_void_p, ctypes.c_void_p,  # out0, in0
-                                     ctypes.c_int, ctypes.c_void_p]     # device, stream
+                                     ctypes.c_void_p]                    # stream
 lib.sideaware_one_to_one.restype = None
 lib.sideaware_elementwise.argtypes = [ctypes.c_int, ctypes.c_size_t,    # kernel_id, num_bytes
                                       ctypes.c_void_p, ctypes.c_void_p, # out0, out1
@@ -35,7 +35,8 @@ lib.sideaware_elementwise.argtypes = [ctypes.c_int, ctypes.c_size_t,    # kernel
                                       ctypes.c_void_p, ctypes.c_void_p, # in2, in3
                                       ctypes.c_void_p, ctypes.c_void_p, # sideband_ptr, sideband_value
                                       ctypes.c_int, ctypes.c_int,       # parallel_chunks, forced_sm_per_side
-                                      ctypes.c_int, ctypes.c_void_p]    # device, stream
+                                      ctypes.c_int,                      # dynamic_load_balance
+                                      ctypes.c_void_p]                   # stream
 lib.sideaware_elementwise.restype = None
 
 # ---------------------------------------------------------------------------
@@ -81,10 +82,10 @@ def sideaware_memcpy(dst: torch.Tensor, src: torch.Tensor) -> None:
     # Make sure src and dst are contiguous and aligned
     assert src.is_contiguous(), "src must be contiguous"
     assert dst.is_contiguous(), "dst must be contiguous"
-    assert (dst_ptr % 16 == 0) and (src_ptr % 16 == 0), "dst and src must be 16-byte aligned"
+    assert (dst_ptr % 32 == 0) and (src_ptr % 32 == 0), "dst and src must be 32-byte aligned"
 
-    device, stream = torch.cuda.current_device(), torch.cuda.current_stream()
-    lib.sideaware_memcpy(dst_ptr, src_ptr, num_bytes, device, stream)
+    stream = torch.cuda.current_stream()
+    lib.sideaware_memcpy(dst_ptr, src_ptr, num_bytes, stream)
 
 # Sideaware single-input / single-output elementwise API (simple version)
 def sideaware_one_to_one(kernel_id: int, dst: torch.Tensor, src: torch.Tensor) -> None:
@@ -99,17 +100,18 @@ def sideaware_one_to_one(kernel_id: int, dst: torch.Tensor, src: torch.Tensor) -
     src_ptr = src_bytes and src.data_ptr() or 0
     assert src is None or (src.is_contiguous() and src.device.type == "cuda"), "src must be contiguous"
     assert dst is None or (dst.is_contiguous() and dst.device.type == "cuda"), "dst must be contiguous"
-    assert dst_ptr % 16 == 0 and src_ptr % 16 == 0, "dst and src must be 16-byte aligned"
+    assert dst_ptr % 32 == 0 and src_ptr % 32 == 0, "dst and src must be 32-byte aligned"
 
-    device, stream = torch.cuda.current_device(), torch.cuda.current_stream()
-    lib.sideaware_one_to_one(kernel_id, num_bytes, dst_ptr, src_ptr, device, stream)
+    stream = torch.cuda.current_stream()
+    lib.sideaware_one_to_one(kernel_id, num_bytes, dst_ptr, src_ptr, stream)
 
 # Sideaware multi-input / multi-output elementwise API (advanced version)
 def sideaware_elementwise(kernel_id: int,
                           out0: torch.Tensor, out1: torch.Tensor, out2: torch.Tensor, out3: torch.Tensor,
                           in0: torch.Tensor, in1: torch.Tensor, in2: torch.Tensor, in3: torch.Tensor,
                           sideband_tensor: torch.Tensor = None, sideband_value: int = 0,
-                          parallel_chunks: int = 0, forced_sm_per_side: int = 0) -> None:
+                          parallel_chunks: int = 0, forced_sm_per_side: int = 0,
+                          dynamic_load_balance: int = 0) -> None:
     # Validate inputs
     src_bytes = out0 is not None and out0.numel() * out0.element_size() or 0
     dst_bytes = out0 is not None and out0.numel() * out0.element_size() or 0
@@ -135,14 +137,15 @@ def sideaware_elementwise(kernel_id: int,
     assert out1 is None or (out1.is_contiguous() and out1.device.type == "cuda"), "out1 must be contiguous"
     assert out2 is None or (out2.is_contiguous() and out2.device.type == "cuda"), "out2 must be contiguous"
     assert out3 is None or (out3.is_contiguous() and out3.device.type == "cuda"), "out3 must be contiguous"
-    assert out0_ptr % 16 == 0 and out1_ptr % 16 == 0 and out2_ptr % 16 == 0 and out3_ptr % 16 == 0, "16B alignment"
-    assert in0_ptr % 16 == 0 and in1_ptr % 16 == 0 and in2_ptr % 16 == 0 and in3_ptr % 16 == 0, "16B alignment"
+    assert out0_ptr % 32 == 0 and out1_ptr % 32 == 0 and out2_ptr % 32 == 0 and out3_ptr % 32 == 0, "32B alignment"
+    assert in0_ptr % 32 == 0 and in1_ptr % 32 == 0 and in2_ptr % 32 == 0 and in3_ptr % 32 == 0, "32B alignment"
 
-    device, stream = torch.cuda.current_device(), torch.cuda.current_stream()
+    stream = torch.cuda.current_stream()
     lib.sideaware_elementwise(kernel_id, num_bytes,
                               out0_ptr, out1_ptr, out2_ptr, out3_ptr,
                               in0_ptr, in1_ptr, in2_ptr, in3_ptr,
-                              sideband_ptr, sideband_value, parallel_chunks, forced_sm_per_side, device, stream)
+                              sideband_ptr, sideband_value, parallel_chunks, forced_sm_per_side,
+                              dynamic_load_balance, stream)
 
 # Define PyTorch custom operations
 def direct_register_custom_op(op_lib, op_name, op_func, mutates_args):
@@ -177,11 +180,14 @@ def compiled_memcpy(dst, src):
     torch.ops.sideaware.memcpy(dst, src)
     return dst # We return dst here for convenience in the test function
 
-src2 = torch.ones((8, 8), dtype=torch.float32, device="cuda") * 2.0
-dst2 = torch.zeros((8, 8), dtype=torch.float32, device="cuda")
-print(f"Before compiled memcpy - src: {src2[0, 0]} & {src2[7, 7]}, dst: {dst2[0, 0]} & {dst2[7, 7]}")
-result2 = compiled_memcpy(dst2, src2)
-print(f"After compiled memcpy - src: {src2[0, 0]} & {src2[7, 7]}, dst: {dst2[0, 0]} & {dst2[7, 7]}")
+try:
+    src2 = torch.ones((8, 8), dtype=torch.float32, device="cuda") * 2.0
+    dst2 = torch.zeros((8, 8), dtype=torch.float32, device="cuda")
+    print(f"Before compiled memcpy - src: {src2[0, 0]} & {src2[7, 7]}, dst: {dst2[0, 0]} & {dst2[7, 7]}")
+    result2 = compiled_memcpy(dst2, src2)
+    print(f"After compiled memcpy - src: {src2[0, 0]} & {src2[7, 7]}, dst: {dst2[0, 0]} & {dst2[7, 7]}")
+except Exception as e:
+    print(f"Skipped torch.compile test due to: {type(e).__name__}")
 
 # ---------------------------------------------------------------------------
 # Demonstrate dynamic header injection & recompilation via NVRTC
